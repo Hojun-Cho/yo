@@ -1,0 +1,216 @@
+#!/bin/sh
+set -eu
+
+usage_text='usage: show [-q] [-t title] [-w dir] [-l line] [--] [cmd [arg...]]'
+
+usage() {
+	printf '%s\n' "$usage_text" >&2
+	exit 2
+}
+
+require_nonblank() {
+	case $1 in
+		*[![:space:]]*) ;;
+		*) usage ;;
+	esac
+}
+
+run_remote_show() {
+	mode=${1:-}
+	set -- -C : show
+	[ "$quiet" -eq 1 ] && set -- "$@" -q
+	[ -n "$title" ] && set -- "$@" -t "$title"
+	[ -n "$line" ] && set -- "$@" -l "$line"
+	if [ "$mode" = exec ]; then
+		exec yo "$@"
+	fi
+	yo "$@"
+}
+
+quiet=0
+title=
+wdir=
+line=
+after_dash=0
+
+while [ $# -gt 0 ]; do
+	case $1 in
+		-h|-help|--help)
+			printf '%s\n' "$usage_text"
+			exit 0
+			;;
+		--)
+			after_dash=1
+			shift
+			break
+			;;
+		-q)
+			quiet=1
+			shift
+			;;
+		-t|-w|-l)
+			[ $# -ge 2 ] || usage
+			require_nonblank "$2"
+			case $1 in
+				-t) title=$2 ;;
+				-w) wdir=$2 ;;
+				-l) line=$2 ;;
+			esac
+			shift 2
+			;;
+		-t=*|-w=*|-l=*)
+			val=${1#*=}
+			require_nonblank "$val"
+			case $1 in
+				-t=*) title=$val ;;
+				-w=*) wdir=$val ;;
+				-l=*) line=$val ;;
+			esac
+			shift
+			;;
+		-)
+			break
+			;;
+		-*)
+			printf 'show: unknown flag: %s\n' "$1" >&2
+			exit 2
+			;;
+		*)
+			break
+			;;
+	esac
+done
+
+[ -n "${YO_CALLER:-}" ] || { printf '%s\n' 'show: YO_CALLER is not set' >&2; exit 1; }
+
+if [ -n "$line" ]; then
+	case $line in
+		*[!0-9]*) usage ;;
+	esac
+	trimmed=${line#"${line%%[!0]*}"}
+	[ -n "$trimmed" ] || usage
+fi
+
+if [ -n "$wdir" ]; then
+	case $wdir in
+		'~') wdir=$HOME ;;
+		'~/'*) wdir="$HOME/${wdir#'~/'}" ;;
+	esac
+	cd -- "$wdir"
+fi
+
+if [ $# -eq 0 ] || { [ "$after_dash" -eq 0 ] && [ $# -eq 1 ] && [ "$1" = - ]; }; then
+	if [ $# -eq 0 ] && [ -t 0 ]; then
+		usage
+	fi
+	run_remote_show exec >/dev/null
+fi
+
+if [ -z "$title" ]; then
+	title=$*
+fi
+
+if [ -t 0 ]; then
+	exec </dev/null
+fi
+
+tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/show.XXXXXX")
+fifo="$tmp_dir/out.fifo"
+rc_file="$tmp_dir/rc"
+pid_file="$tmp_dir/pid"
+mkfifo "$fifo"
+
+cmd_pid=
+kill_cmd() {
+	[ ! -s "$rc_file" ] || return 0
+	[ -n "$cmd_pid" ] || return 0
+	target=
+	w=0
+	while [ "$w" -lt 4 ] && [ ! -s "$pid_file" ] && [ ! -s "$rc_file" ] && kill -0 "$cmd_pid" 2>/dev/null; do
+		if ! sleep 0.05 2>/dev/null; then
+			sleep 1
+			break
+		fi
+		w=$((w + 1))
+	done
+	[ ! -s "$rc_file" ] || return 0
+	target=$(cat "$pid_file" 2>/dev/null || true)
+	if [ -n "$target" ]; then
+		pid=${target#-}
+		kill -TERM "$target" 2>/dev/null || true
+		[ "$target" != "$pid" ] && kill -TERM "$pid" 2>/dev/null || true
+		i=0
+		while [ "$i" -lt 4 ] && { kill -0 "$target" 2>/dev/null || { [ "$target" != "$pid" ] && kill -0 "$pid" 2>/dev/null; }; }; do
+			if ! sleep 0.05 2>/dev/null; then
+				sleep 1
+				break
+			fi
+			i=$((i + 1))
+		done
+		kill -KILL "$target" 2>/dev/null || true
+		[ "$target" != "$pid" ] && kill -KILL "$pid" 2>/dev/null || true
+	fi
+	kill -TERM "$cmd_pid" 2>/dev/null || true
+	if kill -0 "$cmd_pid" 2>/dev/null; then
+		sleep 0.05 2>/dev/null || sleep 1
+		kill -KILL "$cmd_pid" 2>/dev/null || true
+	fi
+}
+
+cleanup() {
+	rm -rf "$tmp_dir"
+}
+trap cleanup EXIT
+trap 'kill_cmd; cleanup; trap - EXIT; exit 130' INT
+trap 'kill_cmd; cleanup; trap - EXIT; exit 143' TERM
+trap 'kill_cmd; cleanup; trap - EXIT; exit 129' HUP
+
+exec 3<&0
+(
+	exec >"$fifo" 2>&1
+	target=
+	trap '
+		[ -n "$target" ] && kill -TERM "$target" 2>/dev/null || true
+		exit 143
+	' TERM
+	if command -v setsid >/dev/null 2>&1; then
+		setsid -- "$@" <&3 3<&- &
+		child=$!
+		target="-$child"
+	else
+		"$@" <&3 3<&- &
+		child=$!
+		target="$child"
+	fi
+	exec 3<&-
+	printf '%s\n' "$target" > "$pid_file"
+	rc=0
+	wait "$child" || rc=$?
+	printf '%d\n' "$rc" > "$rc_file"
+	rm -f "$pid_file"
+	[ "$rc" -eq 0 ] || printf '[exit %d]\n' "$rc" 2>/dev/null || true
+) &
+cmd_pid=$!
+exec 3<&-
+
+show_rc=0
+run_remote_show < "$fifo" || show_rc=$?
+
+if [ ! -s "$rc_file" ] && kill -0 "$cmd_pid" 2>/dev/null; then
+	kill_cmd
+	wait "$cmd_pid" 2>/dev/null || true
+	if [ "$show_rc" -ne 0 ]; then
+		exit "$show_rc"
+	fi
+	exit 130
+fi
+
+wait "$cmd_pid" 2>/dev/null || true
+cmd_rc=$(cat "$rc_file" 2>/dev/null || true)
+if [ "$show_rc" -ne 0 ] && [ "${cmd_rc:-0}" -eq 141 ]; then
+	exit "$show_rc"
+fi
+if [ -n "$cmd_rc" ] && [ "$cmd_rc" -ne 0 ]; then
+	exit "$cmd_rc"
+fi
+exit "$show_rc"

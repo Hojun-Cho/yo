@@ -1,0 +1,14 @@
+[Unit]
+Description=yo peer daemon
+
+[Service]
+Type=simple
+ExecStart="%h/.local/bin/yo" daemon
+# Keep clipboard owners (wl-copy/xclip) and opened viewers alive across restarts.
+KillMode=process
+Restart=always
+RestartSec=5
+TimeoutStopSec=10
+
+[Install]
+WantedBy=default.target

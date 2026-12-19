@@ -1,0 +1,34 @@
+# uHost<TAB>localHost<TAB>want
+# Shared golden cases for Go (internal/wirepath) and Swift (show/src/glass).
+	mac	true
+localhost	mac	true
+LOCALHOST.	mac	true
+127.0.0.1	mac	true
+127.0.1.1	mac	true
+::1	mac	true
+::ffff:127.0.0.1	mac	false
+::1%lo0	mac	false
+10.0.0.1	mac	false
+10.0.0.1	10.0.0.1	true
+mac	10.0.0.1	false
+mac	mac	true
+MAC	mac	true
+mac.	mac	true
+mac.local	mac	true
+mac.local.	mac	true
+mac	mac.local	true
+mac.local	mac.local	true
+mac.lan	mac.lan	true
+mac	mac.lan	true
+mac.local	mac.lan	false
+mac.evil.com	mac	false
+other	mac	false
+other	mac.local	false
+.	mac	false
+	mac.local	true
+mac		false
+2001:0db8::1	2001:db8::1	true
+2001:DB8:0:0::1	2001:db8::1	true
+2001:db8::1	2001:db8::2	false
+0:0:0:0:0:0:0:1	mac	true
+::ffff:10.0.0.1	10.0.0.1	false

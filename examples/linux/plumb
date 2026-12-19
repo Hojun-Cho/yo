@@ -1,0 +1,92 @@
+#!/bin/sh
+set -eu
+
+usage() {
+	printf '%s\n' 'usage: plumb [-n] [-f rules] [-w dir] [--] [target]' >&2
+	exit 2
+}
+
+dry=0
+rules=
+wdir=
+after_dash=0
+while [ $# -gt 0 ]; do
+	case $1 in
+		-h|-help|--help)
+			printf '%s\n' 'usage: plumb [-n] [-f rules] [-w dir] [--] [target]'
+			exit 0
+			;;
+		--)
+			after_dash=1
+			shift
+			break
+			;;
+		-n)
+			dry=1
+			shift
+			;;
+		-f)
+			[ $# -ge 2 ] && [ -n "$2" ] || usage
+			rules=$2
+			shift 2
+			;;
+		-f=*)
+			rules=${1#-f=}
+			[ -n "$rules" ] || usage
+			shift
+			;;
+		-w)
+			[ $# -ge 2 ] && [ -n "$2" ] || usage
+			wdir=$2
+			shift 2
+			;;
+		-w=*)
+			wdir=${1#-w=}
+			[ -n "$wdir" ] || usage
+			shift
+			;;
+		-)
+			break
+			;;
+		-*)
+			printf 'plumb: unknown flag: %s\n' "$1" >&2
+			exit 2
+			;;
+		*)
+			break
+			;;
+	esac
+done
+
+[ $# -le 1 ] || usage
+[ -n "${YO_CALLER:-}" ] || { printf '%s\n' 'plumb: YO_CALLER is not set' >&2; exit 1; }
+
+if [ -n "$wdir" ]; then
+	case $wdir in
+		'~') wdir=$HOME ;;
+		'~/'*) wdir="$HOME/${wdir#'~/'}" ;;
+	esac
+	cd -- "$wdir"
+fi
+
+if [ $# -eq 0 ] || { [ "$after_dash" -eq 0 ] && [ "$1" = - ]; }; then
+	if [ $# -eq 0 ] && [ -t 0 ]; then
+		usage
+	fi
+	set -- -C : plumb
+	[ "$dry" -eq 1 ] && set -- "$@" -n
+	[ -n "$rules" ] && set -- "$@" -f "$rules"
+	if [ -t 0 ] && [ -t 1 ] && [ -t 2 ]; then
+		exec 3>&1
+		rc=$({ { r=0; yo "$@" 2>&1 1>&3 3>&- 4>&- || r=$?; printf '%d\n' "$r" >&4; } | cat >&2 3>&- 4>&-; } 4>&1)
+		exec 3>&-
+		exit "${rc:-1}"
+	fi
+	exec yo "$@"
+fi
+
+target=$1
+set -- -C : plumb
+[ "$dry" -eq 1 ] && set -- "$@" -n
+[ -n "$rules" ] && set -- "$@" -f "$rules"
+exec yo "$@" -- "$target"
