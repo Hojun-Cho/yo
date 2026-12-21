@@ -1,0 +1,28 @@
+# URLs and man pages
+match ^(?:https?://\S+|mailto:\S+|tel:\S+)$
+run yo open -- $data
+
+match ^([A-Za-z0-9_][A-Za-z0-9._-]*)\(([1-9][a-z]*)\)$
+run show -q -t 'man '$1'('$2')' yo . sh -c 'MANPAGER=cat man "$1" "$2" | col -bx' _ $2 $1
+
+# Media and PDFs
+is file
+path (?i)\.(pdf|png|jpe?g|webp|svg)$
+run yo open -- $file
+
+# Files, directories, remote peer paths, and Go symbols
+is file
+addr ,
+run show -t $file:$addr -l $addr cat -- $file
+
+is file
+run B -- $file $line $col
+
+is dir
+run yo open -- $file
+
+match ^[A-Za-z0-9][A-Za-z0-9._-]+:(?:/(?:[^/]\S*)?|[A-Za-z]:[/\\]\S*)$
+run yo open -- $data
+
+match ^([a-z][A-Za-z0-9/_.-]*\.[A-Z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)*)(?:\(\))?$
+run show -q yo . go doc $1

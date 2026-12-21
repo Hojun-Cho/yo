@@ -1,0 +1,591 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/Hojun-Cho/yo/internal/fs"
+	"github.com/Hojun-Cho/yo/internal/peer"
+	"github.com/Hojun-Cho/yo/internal/peer/rpctest"
+	"github.com/Hojun-Cho/yo/internal/proto"
+	"github.com/Hojun-Cho/yo/internal/wirepath"
+)
+
+func newPipeLocalClient(t *testing.T, h func(*peer.Responder, *peer.Request)) *peer.LocalClient {
+	t.Helper()
+	ln := rpctest.NewPipeListener()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = peer.ServeListener(ctx, ln, h, 5*time.Second)
+	}()
+	lc := &peer.LocalClient{Dial: ln.Dial}
+	t.Cleanup(func() {
+		cancel()
+		_ = ln.Close()
+		<-done
+	})
+	return lc
+}
+
+func assertUsageExit(t *testing.T, err error, label string) {
+	t.Helper()
+	if err == nil {
+		t.Errorf("%s: succeeded, want exit code 2", label)
+		return
+	}
+	if ee, ok := errors.AsType[cliExitError](err); !ok || ee.Code != 2 {
+		t.Errorf("%s: err = %#v, want exit code 2", label, err)
+	}
+}
+
+func TestCLIExitDecision(t *testing.T) {
+	t.Parallel()
+	stdoutEPIPE := &os.PathError{Op: "write", Path: os.Stdout.Name(), Err: syscall.EPIPE}
+	for _, tc := range []struct {
+		name        string
+		err         error
+		code        int
+		out, errOut string
+	}{
+		{"nil", nil, 0, "", ""},
+		{"help", flag.ErrHelp, 0, "usage: yo x\n", ""},
+		{"stdout_epipe", stdoutEPIPE, 0, "", ""},
+		{"exit_141_epipe", cliExitError{Code: 141, Err: stdoutEPIPE}, 141, "", ""},
+		{"usage_error", cliExitError{Code: 2, Err: usageTextError("usage: yo x")}, 2, "", "usage: yo x\n"},
+		{"exit_prefixed", cliExitError{Code: 3, Err: errors.New("boom")}, 3, "", "yo: boom\n"},
+		{"exit_bare", cliExitError{Code: 1}, 1, "", ""},
+		{"canceled", context.Canceled, 130, "", ""},
+		{"canceled_wrapped", fmt.Errorf("dial: %w", context.Canceled), 130, "", ""},
+		{"canceled_cli_exit", cliExitError{Code: 1, Err: context.Canceled}, 130, "", ""},
+		{"canceled_usage_exit", cliExitError{Code: 2, Err: context.Canceled}, 2, "", "yo: context canceled\n"},
+		{"input_error", proto.InputError{Msg: "bad"}, 2, "", "yo: bad\n"},
+		{"plain", errors.New("boom"), 1, "", "yo: boom\n"},
+	} {
+		code, out, errOut := cliExitDecision("yo", "x", "usage: yo x", tc.err)
+		if code != tc.code || out != tc.out || errOut != tc.errOut {
+			t.Errorf("%s: got (%d, %q, %q), want (%d, %q, %q)", tc.name, code, out, errOut, tc.code, tc.out, tc.errOut)
+		}
+	}
+}
+
+func TestParseRemoteArgs(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name           string
+		args           []string
+		wantPeer       string
+		wantSess       string
+		wantRequireCwd bool
+		wantNoPTY      bool
+		wantCmd        []string
+	}{
+		{name: "plain_shell", args: []string{"box"}, wantPeer: "box"},
+		{name: "self_shell", args: []string{"self"}, wantPeer: "self"},
+		{name: "require_cwd_shell", args: []string{"-C", "box"}, wantPeer: "box", wantRequireCwd: true},
+		{name: "no_pty_shell", args: []string{"-T", "box"}, wantPeer: "box", wantNoPTY: true},
+		{name: "require_cwd_no_pty_session_cmd", args: []string{"-C", "-T", "-s", "build", "box", "pwd"}, wantPeer: "box", wantSess: "build", wantRequireCwd: true, wantNoPTY: true, wantCmd: []string{"pwd"}},
+		{name: "plain_cmd", args: []string{"box", "ls", "-l"}, wantPeer: "box", wantCmd: []string{"ls", "-l"}},
+		{name: "session_cmd", args: []string{"-s", "build", "box", "make", "-j8", "-k"}, wantPeer: "box", wantSess: "build", wantCmd: []string{"make", "-j8", "-k"}},
+		{name: "equals_sname", args: []string{"-s=work", "box"}, wantPeer: "box", wantSess: "work"},
+		{name: "post_pos_flags_are_cmd", args: []string{"box", "-C", "-T", "-s", "work"}, wantPeer: "box", wantCmd: []string{"-C", "-T", "-s", "work"}},
+		{name: "dashdash_peer", args: []string{"--", "box", "ls"}, wantPeer: "box", wantCmd: []string{"ls"}},
+	} {
+		opts, err := parseRemoteArgs(tc.args)
+		if err != nil {
+			t.Errorf("%s: err=%v", tc.name, err)
+			continue
+		}
+		if opts.Peer != tc.wantPeer || opts.Session != tc.wantSess || opts.RequireCwd != tc.wantRequireCwd || opts.NoPTY != tc.wantNoPTY || !slices.Equal(opts.Cmd, tc.wantCmd) {
+			t.Errorf("%s: got opts=%+v", tc.name, opts)
+		}
+	}
+	for _, bad := range [][]string{
+		nil,
+		{"--"},
+		{"-C"},
+		{"-s", "work"},
+		{"-s", "bad/name", "box"},
+		{"-x", "box"},
+	} {
+		_, err := parseRemoteArgs(bad)
+		assertUsageExit(t, err, "parseRemoteArgs("+strings.Join(bad, " ")+")")
+	}
+}
+
+func TestParseWakeAndPSArgs(t *testing.T) {
+	t.Parallel()
+	for _, peerName := range []string{"box", "self", ".", ":"} {
+		got, err := parseWakeArgs([]string{peerName})
+		if err != nil || got != peerName {
+			t.Errorf("parseWakeArgs(%q) = (%q, %v), want (%q, nil)", peerName, got, err, peerName)
+		}
+	}
+	if _, err := callLocalTarget(context.Background(), peer.NewLocalClient(""), strings.Repeat("a", 70000), peer.OpWoL, 0, nil, nil); err == nil {
+		t.Error("callLocalTarget(>65535) succeeded, want InputError")
+	} else if _, ok := errors.AsType[proto.InputError](err); !ok {
+		t.Errorf("callLocalTarget(>65535) err = %#v, want proto.InputError", err)
+	}
+	for _, bad := range [][]string{
+		nil,
+		{"-bad"},
+		{"box", "extra"},
+	} {
+		_, err := parseWakeArgs(bad)
+		assertUsageExit(t, err, "parseWakeArgs("+strings.Join(bad, " ")+")")
+	}
+
+	for _, tc := range []struct {
+		args       []string
+		peer, kill string
+	}{
+		{nil, "", ""},
+		{[]string{"box"}, "box", ""},
+		{[]string{"box", "kill", "work"}, "box", "work"},
+		{[]string{"box", "kill", "@deadbeef"}, "box", "@deadbeef"},
+	} {
+		if spec, err := parsePSArgs(tc.args); err != nil || spec.Peer != tc.peer || spec.Kill != tc.kill {
+			t.Errorf("parsePSArgs(%v) = (%+v, %v)", tc.args, spec, err)
+		}
+	}
+	for _, bad := range [][]string{
+		{"kill", "work"},
+		{"box", "kill"},
+		{"box", "kill", "bad/name"},
+		{"box", "kill", "@DEADBEEF"},
+	} {
+		_, err := parsePSArgs(bad)
+		assertUsageExit(t, err, "parsePSArgs("+strings.Join(bad, " ")+")")
+	}
+	if got, want := formatPSRow("box", "work\trunning\ttrue\tfalse\t3725\tzsh"), "box\twork\trunning\ttrue\tfalse\t1h2m\tzsh"; got != want {
+		t.Errorf("formatPSRow = %q, want %q", got, want)
+	}
+}
+
+func TestOpenArgs(t *testing.T) {
+	t.Parallel()
+	if got, err := readOpenStdin(strings.NewReader("  https://9p.io/plan9\n")); err != nil || got != "https://9p.io/plan9" {
+		t.Fatalf("readOpenStdin = (%q, %v)", got, err)
+	}
+	for _, bad := range []string{"   \n", "https://9p.io\nsecond\n", "a\r\nb"} {
+		if _, err := readOpenStdin(strings.NewReader(bad)); err == nil {
+			t.Errorf("readOpenStdin(%q) succeeded, want error", bad)
+		}
+	}
+
+	const (
+		linuxCwd = "/home/bob"
+		winCwd   = `C:\Users\bob`
+	)
+
+	for _, tc := range []struct {
+		in     string
+		cwd    string
+		caller string
+		goos   string
+		want   string
+		ok     bool
+	}{
+		{"HTTPS://9p.io", linuxCwd, "", "linux", "HTTPS://9p.io", true},
+		{"mailto:test@example.com", linuxCwd, "", "linux", "mailto:test@example.com", true},
+		{"vscode://file/var/a", linuxCwd, "", "linux", "", false},
+		{"ssh://host", linuxCwd, "", "linux", "", false},
+		{`N:\box\doc.pdf`, linuxCwd, "", "linux", "", false},
+		{`N:\box\doc.pdf`, winCwd, "", "windows", `N:\box\doc.pdf`, true},
+		{"/n/box/doc.pdf", linuxCwd, "", "linux", "/n/box/doc.pdf", true},
+		{"/n/box/a/../b", linuxCwd, "", "linux", "/n/box/b", true},
+		{"/System/Volumes/Data/n/box/doc.pdf", linuxCwd, "", "darwin", "/n/box/doc.pdf", true},
+		{"report.pdf", "/n/box/proj", "", "linux", "/n/box/proj/report.pdf", true},
+		{"box/doc.pdf", "/n", "", "linux", "/n/box/doc.pdf", true},
+		{"n/box/doc.pdf", "/", "", "linux", "/n/box/doc.pdf", true},
+		{"n/box/../../etc/passwd", "/", "", "linux", "", false},
+		{"n/box/../other/secret", "/System/Volumes/Data", "", "darwin", "", false},
+		{"./log:2026.txt", linuxCwd, "", "linux", "/home/bob/log:2026.txt", true},
+		{`.\log.txt`, winCwd, "", "windows", `C:\Users\bob\log.txt`, true},
+		{"/n/box/../etc/passwd", linuxCwd, "", "linux", "", false},
+		{"/tmp/../n/box/doc.pdf", linuxCwd, "", "linux", "", false},
+		{"FILE:///var/test.pdf", linuxCwd, "", "linux", "/var/test.pdf", true},
+		{"file:/var/test.pdf", linuxCwd, "", "linux", "/var/test.pdf", true},
+		{"file:/tmp/a%00b", linuxCwd, "", "linux", "", false},
+		{"file:/%2fetc/hosts", linuxCwd, "", "linux", "", false},
+		{"file://rig.local/home/bob/img.png", linuxCwd, "", "linux", "/home/bob/img.png", true},
+		{"file://rig.evil.com/etc/passwd", linuxCwd, "", "linux", "", false},
+		{"file:///n/box/doc.pdf", linuxCwd, "", "linux", "/n/box/doc.pdf", true},
+		{"file:///C:/Users/bob/doc.pdf", winCwd, "", "windows", `C:\Users\bob\doc.pdf`, true},
+		{"file://C:/Users/bob/img.png", linuxCwd, "", "linux", "", false},
+		{"~/Desktop/img.png", "/tmp", "", "linux", "/home/bob/Desktop/img.png", true},
+		{`~\Desktop\img.png`, `C:\Temp`, "", "windows", `C:\Users\bob\Desktop\img.png`, true},
+		{"~/../../n/box/doc.pdf", "/tmp", "", "linux", "", false},
+		{"box:/tmp/out.html", linuxCwd, "", "linux", "/n/box/tmp/out.html", true},
+		{"box:~", linuxCwd, "", "linux", "/n/box/~", true},
+		{"box:~/doc.pdf", linuxCwd, "", "linux", "/n/box/~/doc.pdf", true},
+		{"box:~/../etc", linuxCwd, "", "linux", "", false},
+		{"self:~/doc.pdf", "/tmp", "", "linux", "/home/bob/doc.pdf", true},
+		{"file:///C:/Users/bob/a.pdf", linuxCwd, "", "linux", "", false},
+		{`win:C:\Users\bob\a.pdf`, linuxCwd, "", "linux", "/n/win/c/Users/bob/a.pdf", true},
+		{`win:C:\..\etc`, linuxCwd, "", "linux", "", false},
+		{".:/tmp/a.pdf", "/n/box/proj", "", "linux", "/n/box/tmp/a.pdf", true},
+		{":/tmp/a.pdf", linuxCwd, "mac", "linux", "/n/mac/tmp/a.pdf", true},
+		{":/tmp/a.pdf", linuxCwd, "", "linux", "", false},
+		{"box:/../etc/passwd", linuxCwd, "", "linux", "", false},
+		{"box:/", linuxCwd, "", "linux", "/n/box", true},
+		{"SELF:/tmp/a.html", linuxCwd, "", "linux", "/tmp/a.html", true},
+		{"self:/n/box/../other/a.pdf", linuxCwd, "", "linux", "", false},
+		{"self:/tmp/../n/box/doc.pdf", linuxCwd, "", "linux", "", false},
+		{"../../other/secret.pdf", "/n/box/proj", "", "linux", "", false},
+		{"main.go:42", linuxCwd, "", "linux", "/home/bob/main.go:42", true},
+		{`self:C:\Users\bob\doc.pdf`, winCwd, "", "windows", `C:\Users\bob\doc.pdf`, true},
+		{`\\server\share\..\..\evil`, winCwd, "", "windows", `\\server\share\evil`, true},
+		{"C:rel.txt", winCwd, "", "windows", "", false},
+		{`C:\Users\bob\a.pdf`, linuxCwd, "", "linux", "", false},
+		{"/tmp/out.html", winCwd, "", "windows", "", false},
+		{"/tmp/a://b", linuxCwd, "", "linux", "/tmp/a:/b", true},
+		{"ftp://example.com", linuxCwd, "", "linux", "", false},
+	} {
+		home := linuxCwd
+		if tc.goos == "windows" {
+			home = winCwd
+		}
+		got, err := resolveClientOpenArg(tc.in, "", func() string { return tc.cwd }, home, "rig", func() string { return tc.caller }, tc.goos)
+		if (err == nil) != tc.ok || (tc.ok && got != tc.want) {
+			t.Errorf("resolveClientOpenArg(%q, %q, %q, %q) = (%q, %v), want (%q, ok=%v)", tc.in, tc.cwd, tc.caller, tc.goos, got, err, tc.want, tc.ok)
+		}
+	}
+	for _, tc := range []struct {
+		in, targetPeer, goos, want string
+		ok                         bool
+	}{
+		{`C:\Users\bob\a.pdf`, "desktop", "darwin", "/n/desktop/c/Users/bob/a.pdf", true},
+		{`C:\Users\bob\a.pdf`, "DESKTOP", "linux", "/n/desktop/c/Users/bob/a.pdf", true},
+		{"/tmp/out.html", "rig", "windows", "/n/rig/tmp/out.html", true},
+		{`C:\Users\bob\a.pdf`, "self", "linux", "", false},
+		{`C:\Users\bob\a.pdf`, "SELF", "linux", "", false},
+		{`C:\Users\bob\a.pdf`, "", "darwin", "", false},
+		{`C:\Users\bob\a.pdf`, "bad/peer", "darwin", "", false},
+		{`C:\Users\bob\a.pdf`, "@work=desktop", "darwin", "", false},
+		{"file://box/home/u/doc.pdf", "box", "linux", "/n/box/home/u/doc.pdf", true},
+		{"file:///C:/Users/bob/a.pdf", "win", "linux", "/n/win/c/Users/bob/a.pdf", true},
+		{"file://box/", "box", "linux", "/n/box", true},
+		{"file://box/n/mac/tmp/a.pdf", "box", "linux", "/n/mac/tmp/a.pdf", true},
+		{"file://box/n/../etc/passwd", "box", "linux", "", false},
+		{"/", "rig", "windows", "/n/rig", true},
+		{"/tmp/local.txt", "rig", "darwin", "/tmp/local.txt", true},
+	} {
+		got, err := resolveClientOpenArg(tc.in, tc.targetPeer, func() string { return linuxCwd }, linuxCwd, "rig", func() string { return "desktop" }, tc.goos)
+		if (err == nil) != tc.ok || (tc.ok && got != tc.want) {
+			t.Errorf("resolveClientOpenArg(%q, targetPeer=%q, %q) = (%q, %v), want (%q, ok=%v)", tc.in, tc.targetPeer, tc.goos, got, err, tc.want, tc.ok)
+		}
+	}
+	if _, err := resolveClientOpenArg(`C:\Users\bob\a.pdf`, "SELF", func() string { return linuxCwd }, linuxCwd, "rig", func() string { return "" }, "linux"); err == nil {
+		t.Error("resolveClientOpenArg(SELF) succeeded, want InputError")
+	} else if _, ok := errors.AsType[proto.InputError](err); !ok {
+		t.Errorf("resolveClientOpenArg(SELF) err = %#v, want proto.InputError", err)
+	}
+	noCwd := func() string { t.Fatal("cwd resolved unexpectedly"); return "" }
+	for _, raw := range []string{"https://example.com", "/n/box/home/bob/doc.pdf", "box:/home/bob/doc.pdf", "/tmp/local.pdf"} {
+		if _, err := resolveClientOpenArg(raw, "", noCwd, linuxCwd, "rig", func() string { return "" }, "linux"); err != nil {
+			t.Errorf("resolveClientOpenArg(%q) with fatal cwd: %v", raw, err)
+		}
+	}
+	if _, err := resolveClientOpenArg("~/img.png", "", noCwd, "", "rig", func() string { return "" }, "linux"); err == nil {
+		t.Error("resolveClientOpenArg(~/img.png) with empty homeDir succeeded")
+	}
+
+	for _, tc := range []struct {
+		args     []string
+		wantPeer string
+		wantRaw  string
+		wantFlag uint8
+		wantExp  bool
+	}{
+		{[]string{"/n/box/home/bob/doc.pdf"}, "", "/n/box/home/bob/doc.pdf", 0, false},
+		{[]string{"http://localhost:5173"}, "", "http://localhost:5173", 0, false},
+		{[]string{"macbook", "http://localhost:5173"}, "macbook", "http://localhost:5173", 0, true},
+		{[]string{":", "http://localhost:5173"}, ":", "http://localhost:5173", 0, true},
+		{[]string{"box", "http://localhost:8080"}, "box", "http://localhost:8080", 0, true},
+		{[]string{"-R", "/n/box/report.pdf"}, "", "/n/box/report.pdf", peer.FlagReveal, false},
+		{[]string{"box", "-R"}, "box", "-R", 0, true},
+		{[]string{"--", "-"}, "", "-", 0, false},
+		{[]string{"-R", "--", "box", "-"}, "box", "-", peer.FlagReveal, true},
+		{[]string{"./log:2026.txt"}, "", "./log:2026.txt", 0, false},
+		{[]string{"mailto:test@example.com"}, "", "mailto:test@example.com", 0, false},
+	} {
+		spec, err := parseOpenArgs(tc.args, nil, true)
+		if err != nil || spec.peer != tc.wantPeer || spec.raw != tc.wantRaw || spec.flag != tc.wantFlag || spec.explicitPeer != tc.wantExp {
+			t.Errorf("parseOpenArgs(%v) = (%+v, err=%v)", tc.args, spec, err)
+		}
+	}
+	_, err := parseOpenArgs([]string{"-R"}, strings.NewReader("https://9p.io"), true)
+	assertUsageExit(t, err, "parseOpenArgs(-R tty)")
+	for _, bad := range [][]string{nil, {"-x", "box", "http://localhost:8080"}, {"-t", "/n/box/main.go"}, {"a", "b", "c"}} {
+		_, err := parseOpenArgs(bad, nil, true)
+		assertUsageExit(t, err, "parseOpenArgs("+strings.Join(bad, " ")+")")
+	}
+	if _, err := parseOpenArgs([]string{"-h"}, nil, true); err == nil {
+		t.Error("parseOpenArgs(-h) returned nil")
+	}
+}
+
+func TestPeerCLI(t *testing.T) {
+	t.Parallel()
+	stateDir := t.TempDir()
+
+	ctx := context.Background()
+	if err := runPeer(ctx, stateDir, []string{"add", "BOX", "100.64.0.2", "AA-BB-CC-DD-EE-FF"}, io.Discard, nil); err != nil {
+		t.Fatalf("peer add BOX: %v", err)
+	}
+	if err := runPeer(ctx, stateDir, []string{"add", "laptop", "100.64.0.3:0"}, io.Discard, nil); err != nil {
+		t.Fatalf("peer add laptop: %v", err)
+	}
+	if err := runPeer(ctx, stateDir, []string{"add", "dup", "100.64.0.2:9420"}, io.Discard, nil); err == nil {
+		t.Fatal("expected duplicate IP to fail")
+	}
+	if err := runPeer(ctx, stateDir, []string{"add", "box", "100.64.0.22:9500"}, io.Discard, nil); err != nil {
+		t.Fatalf("peer upsert box: %v", err)
+	}
+	for _, bad := range [][]string{
+		{"add", "cp", "100.64.0.9"},
+		{"add", "badhost", "box.local"},
+		{"add", "zeroip", "0.0.0.0"},
+		{"add", "badmac", "100.64.0.9", "ff:ff:ff:ff:ff:ff"},
+		{"add", "emptymac", "100.64.0.9", ""},
+		{"bogus"},
+	} {
+		assertUsageExit(t, runPeer(ctx, stateDir, bad, io.Discard, nil), "peer("+strings.Join(bad, " ")+")")
+	}
+	if err := runPeer(ctx, stateDir, []string{"rm", "missing"}, io.Discard, nil); err == nil {
+		t.Errorf("expected peer rm missing to fail")
+	}
+
+	var lsBuf bytes.Buffer
+	if err := runPeer(ctx, stateDir, nil, &lsBuf, nil); err != nil {
+		t.Fatal(err)
+	}
+	if want := "box     100.64.0.22:9500  aa:bb:cc:dd:ee:ff\nlaptop  100.64.0.3:0\n"; lsBuf.String() != want {
+		t.Fatalf("peer list = %q, want %q", lsBuf.String(), want)
+	}
+	if err := runPeer(ctx, stateDir, []string{"add", "box", "100.64.0.22:9500", "-"}, io.Discard, nil); err != nil {
+		t.Fatalf("peer clear MAC: %v", err)
+	}
+	lsBuf.Reset()
+	if err := runPeer(ctx, stateDir, nil, &lsBuf, nil); err != nil {
+		t.Fatal(err)
+	}
+	if want := "box     100.64.0.22:9500\nlaptop  100.64.0.3:0\n"; lsBuf.String() != want {
+		t.Fatalf("peer list after clear MAC = %q, want %q", lsBuf.String(), want)
+	}
+	if err := runPeer(ctx, stateDir, []string{"rm", "LAPTOP"}, io.Discard, nil); err != nil {
+		t.Fatal(err)
+	}
+	lsBuf.Reset()
+	if err := runPeer(ctx, stateDir, nil, &lsBuf, nil); err != nil || strings.Contains(lsBuf.String(), "laptop") || !strings.Contains(lsBuf.String(), "box") {
+		t.Fatalf("after rm laptop: (%q, %v)", lsBuf.String(), err)
+	}
+
+	if err := syncDaemonPeers(peer.NewLocalClient(filepath.Join(t.TempDir(), "missing.sock"))); err != nil {
+		t.Errorf("syncDaemonPeers(missing socket) = %v, want nil", err)
+	}
+	errLC := newPipeLocalClient(t, func(w *peer.Responder, r *peer.Request) {
+		if r.Op != peer.OpPeerSync {
+			w.Error(peer.StatusNotFound, "unexpected op")
+			return
+		}
+		w.Error(peer.StatusBadRequest, "bad peers")
+	})
+	if err := syncDaemonPeers(errLC); err == nil {
+		t.Error("syncDaemonPeers(StatusBadRequest) = nil, want error")
+	} else if re, ok := errors.AsType[*peer.RPCError](err); !ok || re.Status != peer.StatusBadRequest {
+		t.Errorf("syncDaemonPeers(StatusBadRequest) = %v, want StatusBadRequest", err)
+	}
+}
+
+func TestDaemonNodeWiring(t *testing.T) {
+	t.Parallel()
+	stateDir := t.TempDir()
+	dn, err := newDaemonNode(peer.Config{
+		StateDir:   stateDir,
+		ListenAddr: "127.0.0.1:0",
+		Logf:       t.Logf,
+	})
+	if err != nil {
+		t.Fatalf("newDaemonNode: %v", err)
+	}
+	ln := rpctest.NewPipeListener()
+	ctx, cancel := context.WithCancel(context.Background())
+	ready := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = dn.node.Serve(ctx, ln, dn.router.Serve, func() { close(ready) })
+	}()
+	t.Cleanup(func() {
+		cancel()
+		_ = ln.Close()
+		<-done
+		dn.close()
+	})
+	<-ready
+
+	lc := &peer.LocalClient{Dial: ln.Dial}
+	if raw, err := callLocalTarget(ctx, lc, "self", peer.OpCPUList, 0, nil, nil); err != nil || len(raw) != 0 {
+		t.Fatalf("OpCPUList(self) = (%q, %v)", raw, err)
+	}
+	srcFile := filepath.Join(stateDir, "src.txt")
+	if err := os.WriteFile(srcFile, []byte("wire-ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dstFile := filepath.Join(stateDir, "dst.txt")
+	dstWire, ok := wirepath.OSPathToWire(dstFile)
+	if !ok {
+		t.Fatalf("OSPathToWire(%q) failed", dstFile)
+	}
+	if err := fs.Push(ctx, lc, srcFile, "self", dstWire, false); err != nil {
+		t.Fatalf("fs.Push: %v", err)
+	}
+	if got, err := os.ReadFile(dstFile); err != nil || string(got) != "wire-ok" {
+		t.Fatalf("dst.txt = (%q, %v), want wire-ok", got, err)
+	}
+}
+
+func TestParseFlags(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		wantVal string
+		wantPos []string
+		wantErr bool
+	}{
+		{"stop_at_pos", []string{"box", "-a", "-s", "work"}, "", []string{"box", "-a", "-s", "work"}, false},
+		{"dashdash", []string{"-s=work", "--", "-x", "cmd"}, "work", []string{"-x", "cmd"}, false},
+		{"missing", []string{"-s"}, "", nil, true},
+		{"unknown", []string{"-z", "x"}, "", nil, true},
+	} {
+		fs := newFlagSet(remoteSpec.name)
+		fs.Bool("a", false, "")
+		s := fs.String("s", "", "")
+		pos, err := parseFlags(fs, tc.args)
+		if tc.wantErr {
+			assertUsageExit(t, err, tc.name)
+			continue
+		}
+		if err != nil || *s != tc.wantVal || !slices.Equal(pos, tc.wantPos) {
+			t.Errorf("%s: got=(%q, %v, err=%v), want=(%q, %v, nil)", tc.name, *s, pos, err, tc.wantVal, tc.wantPos)
+		}
+	}
+}
+
+func TestParseClipArgsAndClient(t *testing.T) {
+	t.Parallel()
+	var storedText []byte
+	lc := newPipeLocalClient(t, func(w *peer.Responder, r *peer.Request) {
+		if r.Op != peer.OpSnarf {
+			w.Error(peer.StatusNotFound, "unexpected op")
+			return
+		}
+		if r.Flags&peer.FlagTarget != 0 {
+			var target string
+			if !peer.ReadMetaExact(r.Meta, &target) || target != "box" {
+				w.Error(peer.StatusBadRequest, "bad target")
+				return
+			}
+		}
+		if r.Flags&peer.FlagWrite != 0 {
+			storedText = bytes.Clone(r.Body)
+			w.OK(0, nil, nil)
+			return
+		}
+		w.OK(0, nil, bytes.Clone(storedText))
+	})
+	if err := runClipWithClient(context.Background(), lc, "box", true, strings.NewReader("clip text"), io.Discard); err != nil {
+		t.Fatalf("runClipWithClient write: %v", err)
+	}
+	var out bytes.Buffer
+	if err := runClipWithClient(context.Background(), lc, "box", false, strings.NewReader(""), &out); err != nil {
+		t.Fatalf("runClipWithClient read: %v", err)
+	}
+	if out.String() != "clip text" {
+		t.Errorf("clip read = %q, want %q", out.String(), "clip text")
+	}
+	if err := runClipWithClient(context.Background(), lc, "mac", true, strings.NewReader("a\x00b"), io.Discard); err == nil {
+		t.Error("runClipWithClient accepted NUL bytes")
+	}
+	if err := runClipWithClient(context.Background(), lc, "mac", true, strings.NewReader(""), io.Discard); err == nil {
+		t.Error("runClipWithClient accepted empty clipboard write")
+	} else if code, _, _ := cliExitDecision("yo clip", "clip", "", err); code != 2 {
+		t.Errorf("empty clip write exit code = %d (err=%v), want 2", code, err)
+	}
+	oversize := bytes.NewReader(bytes.Repeat([]byte("a"), proto.MaxSnarfBytes+1))
+	err := runClipWithClient(context.Background(), nil, "self", true, oversize, io.Discard)
+	if code, _, _ := cliExitDecision("yo clip", "clip", "", err); code != 2 {
+		t.Errorf("oversize clip exit code = %d (err=%v), want 2", code, err)
+	}
+}
+
+func TestResolvePeerArg(t *testing.T) {
+	t.Parallel()
+	localDir := t.TempDir()
+	for _, tc := range []struct {
+		name     string
+		peer     string
+		cwd      string
+		caller   string
+		wantPeer string
+		wantCwd  string
+		wantErr  bool
+	}{
+		{"passthrough", "box", "/n/other/proj", "", "box", "", false},
+		{"colon_caller", ":", localDir, "mac", "mac", "", false},
+		{"colon_no_caller", ":", localDir, "", "", "", true},
+		{"dot_unix_mount", ".", "/n/box/home/alice/proj", "", "box", "/n/box/home/alice/proj", false},
+		{"dot_peer_root", ".", "/n/box", "", "box", "/n/box", false},
+		{"dot_darwin_firmlink", ".", "/System/Volumes/Data/n/box/proj", "", "box", "/System/Volumes/Data/n/box/proj", false},
+		{"dot_win_local_dir", ".", `C:\Users\alice`, "", "self", `C:\Users\alice`, false},
+		{"dot_local_dir", ".", localDir, "", "self", localDir, false},
+		{"dot_n_root", ".", "/n", "", "", "", true},
+		{"dot_empty_cwd", ".", "", "", "", "", true},
+	} {
+		cwdFn := func() string { return tc.cwd }
+		if tc.peer != "." {
+			cwdFn = func() string { t.Fatalf("%s: cwd resolved for peer %q", tc.name, tc.peer); return "" }
+		}
+		gotPeer, gotCwd, err := resolvePeerArg(tc.peer, cwdFn, func() string { return tc.caller })
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("%s: succeeded (%q, %q), want error", tc.name, gotPeer, gotCwd)
+			}
+			continue
+		}
+		if err != nil || gotPeer != tc.wantPeer || gotCwd != tc.wantCwd {
+			t.Errorf("%s: resolvePeerArg(%q, %q) = (%q, %q, %v), want (%q, %q, nil)", tc.name, tc.peer, tc.cwd, gotPeer, gotCwd, err, tc.wantPeer, tc.wantCwd)
+		}
+	}
+
+	s1, err := parseOpenArgs([]string{"."}, nil, true)
+	if err != nil || s1.peer != "" || s1.raw != "." {
+		t.Errorf("parseOpenArgs(.) = (%+v, %v), want (peer=\"\", raw=\".\", nil)", s1, err)
+	}
+	s2, err := parseOpenArgs([]string{".", "foo.txt"}, nil, true)
+	if err != nil || s2.peer != "." || s2.raw != "foo.txt" {
+		t.Errorf("parseOpenArgs(. foo.txt) = (%+v, %v), want (peer=\".\", raw=\"foo.txt\", nil)", s2, err)
+	}
+
+	linkDir := filepath.Join(t.TempDir(), "local-link")
+	if err := os.Symlink(localDir, linkDir); err == nil {
+		if gotPeer, gotCwd, err := resolvePeerArg(".", func() string { return wirepath.ResolveMountedCwd(linkDir) }, func() string { return "" }); err != nil || gotPeer != "self" || gotCwd != linkDir {
+			t.Errorf("resolvePeerArg(., %q) = (%q, %q, %v), want (self, %q, nil)", linkDir, gotPeer, gotCwd, err, linkDir)
+		}
+	}
+}

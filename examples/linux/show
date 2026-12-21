@@ -1,0 +1,88 @@
+#!/bin/sh
+set -eu
+
+usage_text='usage: show [-q] [-t title] [-w dir] [-l addr] [--] [-]'
+
+usage() {
+	printf '%s\n' "$usage_text" >&2
+	exit 2
+}
+
+wdir=
+rem=$#
+set -- "$@" -T -C : show
+
+while [ "$rem" -gt 0 ]; do
+	case $1 in
+		-h|-help|--help)
+			printf '%s\n' "$usage_text"
+			exit 0
+			;;
+		--)
+			shift
+			rem=$((rem - 1))
+			break
+			;;
+		-q)
+			set -- "$@" "$1"
+			shift
+			rem=$((rem - 1))
+			;;
+		-w)
+			[ "$rem" -ge 2 ] || usage
+			wdir=$2
+			case $wdir in *[![:space:]]*) ;; *) usage ;; esac
+			shift 2
+			rem=$((rem - 2))
+			;;
+		-w=*)
+			wdir=${1#-w=}
+			case $wdir in *[![:space:]]*) ;; *) usage ;; esac
+			shift
+			rem=$((rem - 1))
+			;;
+		-t|-l)
+			[ "$rem" -ge 2 ] || usage
+			set -- "$@" "$1" "$2"
+			shift 2
+			rem=$((rem - 2))
+			;;
+		-t=*|-l=*)
+			set -- "$@" "$1"
+			shift
+			rem=$((rem - 1))
+			;;
+		-)
+			break
+			;;
+		-*)
+			printf 'show: unknown flag: %s\n' "$1" >&2
+			exit 2
+			;;
+		*)
+			break
+			;;
+	esac
+done
+
+if [ "$rem" -eq 0 ]; then
+	[ ! -t 0 ] || usage
+elif [ "$rem" -eq 1 ] && [ "$1" = - ]; then
+	shift
+	rem=0
+	set -- "$@" -
+else
+	usage
+fi
+
+[ -n "${YO_CALLER:-}" ] || { printf '%s\n' 'show: YO_CALLER is not set' >&2; exit 1; }
+
+if [ -n "$wdir" ]; then
+	case $wdir in
+		'~') wdir=${HOME:?show: HOME is not set} ;;
+		'~/'*) wdir="${HOME:?show: HOME is not set}/${wdir#'~/'}" ;;
+	esac
+	cd -- "$wdir"
+fi
+
+exec yo "$@"

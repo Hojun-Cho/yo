@@ -1,0 +1,8 @@
+# glass actions (~/.config/glass/actions)
+palette opt+space
+
+p Plumb     plumb
+e Explain   show -t Explain to -e
+t Translate show -t Translate to
+r Proofread show -t Proofread to -p
+c ClipTo    out=$(to) && [ -n "$out" ] && printf '%s' "$out" | yo clip -w

@@ -1,0 +1,93 @@
+#!/bin/sh
+set -eu
+
+usage_text='usage: plumb [-n] [-f rules] [-w dir] [--] [target]'
+
+usage() {
+	printf '%s\n' "$usage_text" >&2
+	exit 2
+}
+
+dry=0
+rules=
+wdir=
+after_dash=0
+while [ $# -gt 0 ]; do
+	case $1 in
+		-h|-help|--help)
+			printf '%s\n' "$usage_text"
+			exit 0
+			;;
+		--)
+			after_dash=1
+			shift
+			break
+			;;
+		-n)
+			dry=1
+			shift
+			;;
+		-f)
+			[ $# -ge 2 ] && [ -n "$2" ] || usage
+			rules=$2
+			shift 2
+			;;
+		-f=*)
+			rules=${1#-f=}
+			[ -n "$rules" ] || usage
+			shift
+			;;
+		-w)
+			[ $# -ge 2 ] && [ -n "$2" ] || usage
+			wdir=$2
+			shift 2
+			;;
+		-w=*)
+			wdir=${1#-w=}
+			[ -n "$wdir" ] || usage
+			shift
+			;;
+		-)
+			break
+			;;
+		-*)
+			printf 'plumb: unknown flag: %s\n' "$1" >&2
+			exit 2
+			;;
+		*)
+			break
+			;;
+	esac
+done
+
+[ $# -le 1 ] || usage
+from_stdin=0
+if [ $# -eq 0 ]; then
+	[ ! -t 0 ] || usage
+	from_stdin=1
+elif [ "$after_dash" -eq 0 ] && [ "$1" = - ]; then
+	from_stdin=1
+else
+	target=$1
+fi
+
+[ -n "${YO_CALLER:-}" ] || { printf '%s\n' 'plumb: YO_CALLER is not set' >&2; exit 1; }
+
+if [ -n "$wdir" ]; then
+	case $wdir in
+		'~') wdir=${HOME:?plumb: HOME is not set} ;;
+		'~/'*) wdir="${HOME:?plumb: HOME is not set}/${wdir#'~/'}" ;;
+	esac
+	cd -- "$wdir"
+fi
+
+set -- -C : plumb
+[ "$from_stdin" -eq 1 ] && set -- -T "$@"
+[ "$dry" -eq 1 ] && set -- "$@" -n
+[ -n "$rules" ] && set -- "$@" -f "$rules"
+if [ "$from_stdin" -eq 1 ]; then
+	set -- "$@" -
+else
+	set -- "$@" -- "$target"
+fi
+exec yo "$@"

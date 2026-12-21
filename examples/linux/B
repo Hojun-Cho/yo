@@ -1,0 +1,43 @@
+#!/bin/sh
+set -eu
+
+usage_text='usage: B [--] <file> [line] [col]'
+
+case ${1:-} in
+	-h|-help|--help)
+		printf '%s\n' "$usage_text"
+		exit 0
+		;;
+	--)
+		shift
+		;;
+	-*)
+		printf 'B: unknown flag: %s\n' "$1" >&2
+		exit 2
+		;;
+esac
+
+[ $# -ge 1 ] && [ $# -le 3 ] || { printf '%s\n' "$usage_text" >&2; exit 2; }
+file=$1
+line=${2:-}
+col=${3:-}
+
+[ -n "$file" ] || { printf '%s\n' 'B: empty file path' >&2; exit 2; }
+[ -z "$col" ] || [ -n "$line" ] || { printf '%s\n' 'B: column requires line number' >&2; exit 2; }
+case $line in "") ;; *[!0123456789]*|0*) printf 'B: invalid line number: %s\n' "$line" >&2; exit 2 ;; esac
+case $col  in "") ;; *[!0123456789]*|0*) printf 'B: invalid column number: %s\n' "$col" >&2; exit 2 ;; esac
+
+[ -n "${YO_CALLER:-}" ] || { printf '%s\n' 'B: YO_CALLER is not set' >&2; exit 1; }
+
+dir=$(dirname -- "$file")
+base=$(basename -- "$file")
+cd -- "$dir"
+if [ "$base" = "/" ]; then
+	target=.
+else
+	target="./$base"
+fi
+set -- -T -C : B -- "$target"
+[ -n "$line" ] && set -- "$@" "$line"
+[ -n "$col" ]  && set -- "$@" "$col"
+exec yo "$@" </dev/null
